@@ -815,6 +815,9 @@ def build_choropleth(
             f"</sub>{extra}"
         )
 
+    # Title the years the map actually draws from. The slider spans the
+    # ignition record too, which starts a year before MCD64A1 does.
+    shown = (max(yr_min, int(b1["year"].min())), min(yr_max, int(b1["year"].max())))
     fig = px.choropleth_map(
         known,
         geojson=shapes["geojson"],
@@ -827,7 +830,8 @@ def build_choropleth(
         opacity=0.75,
         color_continuous_scale="YlOrRd",
         labels={"value": meta["label"]},
-        title=f"{meta['title'].format(level=spec['name'])} ({yr_min}–{yr_max})",
+        title=f"{meta['title'].format(level=spec['name'])} "
+              f"({shown[0]}–{shown[1]})",
     )
 
     # 48 wilaya outlines are structure; 1,541 commune outlines are noise. At
@@ -938,7 +942,11 @@ def chart_recurrence(
         return _empty_fig("No commune burned in this selection")
 
     top["label"] = top["ADM2_NAME"].astype(str) + ", " + top["ADM1_NAME"].astype(str)
-    span = yr_max - yr_min + 1
+    # Out of the years the burned-area record holds, not the years the slider
+    # spans: the slider reaches back to the ignition record's 2000, which
+    # MCD64A1 does not cover, so counting it made every commune look one year
+    # less fire-prone than it is ("of 27" for a 26-year record).
+    span = int(window["year"].nunique())
     fig = px.bar(
         top.iloc[::-1], x="years", y="label", orientation="h",
         title=f"Most Frequently Burning Communes{suffix}",
@@ -2019,6 +2027,43 @@ def render_ignition_section(
     )
 
 
+def coverage_notes(partial: Optional[Tuple[int, int]]) -> str:
+    """Nested Markdown bullets: the span each record actually holds.
+
+    Read from the files, because a typed-in span goes stale the first time a
+    record is extended. The note this replaced still said the August 2021
+    Kabylie fires fell outside the window, long after the record grew to
+    include them.
+    """
+    b1, _, _, _, _ = load_data()
+    burn_end = (f"{MONTH_NAMES[partial[1]]} {partial[0]}" if partial
+                else str(int(b1["year"].max())))
+    lines = [f"  - Burned area and land cover: {int(b1['year'].min())} – "
+             f"{burn_end}"]
+
+    ign = load_ignitions()
+    if ign is not None and not ign.empty:
+        first, last_ign = ign["date"].min(), ign["date"].max()
+        lines.append(f"  - Ignitions: {first.day} {first:%b %Y} – "
+                     f"{last_ign.day} {last_ign:%b %Y}")
+
+    w = load_weather()
+    if w is not None and not w.empty:
+        last = w[w["year"] == w["year"].max()]
+        last = last[last["month"] == last["month"].max()]
+        end_day = int(last["n_days"].max())
+        lines.append(
+            f"  - Fire weather: {int(w['year'].min())} – {end_day} "
+            f"{MONTH_NAMES[int(last['month'].iloc[0])]} "
+            f"{int(last['year'].iloc[0])}")
+
+    check = load_sensor_check()
+    if check is not None and not check.empty:
+        lines.append(f"  - Sensor check: {int(check['year'].min())} – "
+                     f"{int(check['year'].max())}")
+    return "\n".join(lines)
+
+
 # ── Main app ──────────────────────────────────────────────────────────────────
 def main() -> None:
     # Load all data (instant — Parquet cached on first run)
@@ -2041,7 +2086,8 @@ def main() -> None:
     st.caption(
         "**Author:** Zakaria Matougui, researcher at Territory Planning "
         "Research Centre (CRAT), Algeria · "
-        "**Data:** MODIS MCD64A1 (burned area) + MCD12Q1 (land cover)"
+        "**Data:** MODIS MCD64A1 (burned area) + MCD12Q1 (land cover), "
+        "NASA FIRMS (ignitions), ERA5 (fire weather)"
     )
     st.markdown("---")
 
@@ -2299,22 +2345,27 @@ def main() -> None:
     with st.expander("ℹ️ Data notes and caveats"):
         st.markdown(
             f"""
+- **Coverage** — each record ends where its source does, so they do not line up:
+{coverage_notes(partial)}
 - **Burned area** — MODIS **MCD64A1** (500 m). Fires smaller than roughly one
   500 m pixel are not detected, so totals are a **lower bound**, and small
   agricultural or urban-edge fires are systematically under-represented.
 - **Land cover** — MODIS **MCD12Q1**, reported per year and intersected with the
   burned-area mask.
-- **Administrative units** — burned area is aggregated on the **pre-2019
-  48-wilaya** scheme. The boundary file uses the current **58-wilaya** scheme, so
-  the 10 wilayas created in 2019 are shown as *no data* (grey); their fires are
-  counted within their former parent wilayas.
+- **Administrative units** — FAO **GAUL 2015**: 48 wilayas and 1,541 communes,
+  the pre-2019 scheme. Boundaries and burned-area tables come from the same
+  release, so every unit on the map has data. The wilayas created since 2019
+  are not separate units here; their fires are counted within their former
+  parent wilayas.
 - **Communes** are identified by `ADM2_CODE`. 40 commune names are shared by more
   than one wilaya, so name-based selection is not reliable.
-- **Coverage** — {data_yr_min}–{data_yr_max}. The August **2021** Kabylie fires
-  fall outside this window.
-- **Ignitions** — NASA FIRMS active-fire detections (MODIS `MCD14ML` 1 km and/or
-  VIIRS 375 m), clustered in space and time (1.5 km / 5 days) into fire events;
-  the earliest detection of each event is taken as its ignition.
+- **Ignitions** — NASA FIRMS active-fire detections (MODIS `MCD14ML`, 1 km,
+  Terra and Aqua), clustered in space and time (1.5 km / 5 days) into fire
+  events; the earliest detection of each event is taken as its ignition. MODIS
+  only, so the record is one consistent instrument from 2000 on; the
+  **Sensor check** section tests it against VIIRS.
+- **Fire weather** — ERA5 reanalysis (~11 km) via the Open-Meteo archive,
+  sampled per wilaya at the mean position of its own ignitions, June–September.
 - **Ignition filtering** — Algeria's Saharan oil and gas fields are the single
   largest source of thermal anomalies in the archive, so four filters are
   applied: FIRMS `type` must be *presumed vegetation fire* (this alone removes
@@ -2348,7 +2399,7 @@ def main() -> None:
 
     st.caption(
         "Algeria Wildfire Analysis · Built with Streamlit + Plotly · "
-        "Data: NASA MODIS"
+        "Data: NASA MODIS and FIRMS, Copernicus ERA5"
     )
 
 
