@@ -15,6 +15,7 @@ Author: Zakaria Matougui, researcher at Territory Planning Research Centre
 """
 from __future__ import annotations
 
+import calendar
 import json
 import math
 from pathlib import Path
@@ -1374,6 +1375,10 @@ def load_weather() -> Optional[pd.DataFrame]:
     return pd.read_parquet(WEATHER_FILE)
 
 
+# Days in a full fire season. No February in it, so no leap-year case.
+SEASON_DAYS = sum(calendar.monthrange(2001, m)[1] for m in FIRE_SEASON)
+
+
 def weather_seasons(
     w: pd.DataFrame, wilaya: str, yr_min: int, yr_max: int,
 ) -> pd.DataFrame:
@@ -1384,6 +1389,13 @@ def weather_seasons(
     are averaged — the Saharan units bake at 45 C with 10% humidity every
     summer and have nothing to burn, so including them would swamp the signal
     with weather that never starts a fire.
+
+    `complete` is False for a season the record stops partway through. The
+    fetch runs up to the day it is made, so the newest season is usually cut
+    short: 2026 holds 97-98 of its 122 days, missing most of September.
+    Rainfall is a sum, so a short season always looks dry, and a missing
+    September (cooler than August) makes it look hot. Left in, it won both
+    "hottest" and "driest" on missing days alone.
     """
     season = w[w["month"].isin(FIRE_SEASON)
                & (w["year"] >= yr_min) & (w["year"] <= yr_max)]
@@ -1400,25 +1412,61 @@ def weather_seasons(
         rh_min_pct=("rh_min_pct", "mean"),
         wind_max_kmh=("wind_max_kmh", "mean"),
         precip_mm=("precip_mm", "sum"),
+        season_days=("n_days", "sum"),
     ).reset_index()
-    return per_wilaya.groupby("year", observed=True).mean(
+    out = per_wilaya.groupby("year", observed=True).mean(
         numeric_only=True).reset_index()
+    # The shortest wilaya decides: an average over a mix of full and cut
+    # seasons is still a cut season.
+    shortest = per_wilaya.groupby("year", observed=True)["season_days"].min()
+    out["season_days"] = out["year"].map(shortest).astype(int)
+    out["complete"] = out["season_days"] >= SEASON_DAYS
+    return out
+
+
+def complete_seasons(seasons: pd.DataFrame) -> pd.DataFrame:
+    """The full seasons, or every season if none is full.
+
+    The fallback is for a year range holding nothing but the cut season: a
+    figure with a caveat beats an empty panel, and the caller flags it.
+    """
+    full = seasons[seasons["complete"]]
+    return full if not full.empty else seasons
+
+
+def _season_note(seasons: pd.DataFrame) -> List[str]:
+    """Per-season hover text: '' for a full season, else how much is held."""
+    return [
+        "" if done else f"<br><i>partial: {int(d)} of {SEASON_DAYS} days</i>"
+        for done, d in zip(seasons["complete"], seasons["season_days"])
+    ]
 
 
 def chart_fire_weather_days(seasons: pd.DataFrame, suffix: str) -> go.Figure:
-    """Fire-weather days per season against the period's own normal."""
+    """Fire-weather days per season against the period's own normal.
+
+    The normal is taken over full seasons only, and a cut season is greyed
+    the way the burned-area chart greys its incomplete year: its bar can only
+    grow, so colouring it against the median would be a guess.
+    """
     if seasons.empty:
         return _empty_fig("No weather data in this selection")
-    normal = float(seasons["fire_weather_days"].median())
-    colours = ["#9D0208" if v >= normal else "#F48C06"
-               for v in seasons["fire_weather_days"]]
+    normal = float(complete_seasons(seasons)["fire_weather_days"].median())
+    colours = [
+        PARTIAL_FILL if not done else "#9D0208" if v >= normal else "#F48C06"
+        for v, done in zip(seasons["fire_weather_days"], seasons["complete"])
+    ]
     fig = px.bar(
         seasons, x="year", y="fire_weather_days",
         title=f"Fire-Weather Days per Season{suffix}",
         labels={"year": "Year", "fire_weather_days": "Days (Jun–Sep)"},
         template="plotly_white",
     )
-    fig.update_traces(marker_color=colours)
+    fig.update_traces(
+        marker_color=colours, customdata=_season_note(seasons),
+        hovertemplate="<b>%{x}</b><br>%{y:.0f} fire-weather days"
+                      "%{customdata}<extra></extra>",
+    )
     fig.add_hline(y=normal, line_dash="dash", line_color="#495057",
                   annotation_text=f"median {normal:.0f}",
                   annotation_position="top left")
@@ -1448,20 +1496,30 @@ def chart_weather_vs_fire(
     if merged.empty:
         return _empty_fig("No overlapping years")
 
-    fig = px.scatter(
-        merged, x="fire_weather_days", y="ignitions", text="year",
-        title=f"Weather against Ignitions{suffix}",
-        labels={"fire_weather_days": "Fire-weather days (Jun–Sep)",
-                "ignitions": "Ignitions (Jun–Sep)"},
-        template="plotly_white",
-    )
-    fig.update_traces(
-        marker=dict(size=11, color="#9D0208", opacity=0.8),
+    # A cut season sits low-left on both axes for want of days, not of fire,
+    # so it is drawn hollow and grey rather than as a peer of the others.
+    done = merged["complete"].to_numpy()
+    fig = go.Figure(go.Scatter(
+        x=merged["fire_weather_days"], y=merged["ignitions"],
+        mode="markers+text",
+        text=[str(int(y)) + ("" if ok else "*")
+              for y, ok in zip(merged["year"], done)],
+        customdata=_season_note(merged),
+        marker=dict(
+            size=11, opacity=0.8,
+            color=["#9D0208" if ok else "rgba(0,0,0,0)" for ok in done],
+            line=dict(width=[0 if ok else 2 for ok in done],
+                      color=["#9D0208" if ok else "#868E96" for ok in done]),
+        ),
         textposition="top center", textfont=dict(size=9, color="#495057"),
         hovertemplate="<b>%{text}</b><br>%{x:.0f} fire-weather days"
-                      "<br>%{y:,} ignitions<extra></extra>",
+                      "<br>%{y:,} ignitions%{customdata}<extra></extra>",
+    ))
+    fig.update_layout(
+        title=f"Weather against Ignitions{suffix}", template="plotly_white",
+        xaxis_title="Fire-weather days (Jun–Sep)",
+        yaxis_title="Ignitions (Jun–Sep)", showlegend=False,
     )
-    fig.update_layout(showlegend=False)
     return fig
 
 
@@ -1470,9 +1528,14 @@ def chart_weather_drivers(seasons: pd.DataFrame, suffix: str) -> go.Figure:
 
     Plotted as anomalies because the raw units share no scale — 34 °C, 22%,
     25 km/h and 12 mm cannot sit on one axis and be read.
+
+    Full seasons only. A cut season's rainfall is a sum over fewer days, so
+    its anomaly measures the gap in the record, and it would also pull the
+    mean and spread every other year is measured against.
     """
-    if seasons.empty or len(seasons) < 2:
-        return _empty_fig("Not enough years to show anomalies")
+    seasons = seasons[seasons["complete"]]
+    if len(seasons) < 2:
+        return _empty_fig("Not enough complete seasons to show anomalies")
     fields = {
         "t_max_c": "Max temperature",
         "rh_min_pct": "Min humidity",
@@ -1529,10 +1592,13 @@ def render_weather_section(
             st.warning("No weather data for this year range.")
         return
 
-    latest = seasons.iloc[-1]
-    normal = seasons["fire_weather_days"].median()
-    hottest = seasons.loc[seasons["t_max_c"].idxmax()]
-    driest = seasons.loc[seasons["precip_mm"].idxmin()]
+    # Every headline figure is drawn from full seasons, so a season the record
+    # stops partway through cannot be the latest, the hottest or the driest.
+    full = complete_seasons(seasons)
+    latest = full.iloc[-1]
+    normal = full["fire_weather_days"].median()
+    hottest = full.loc[full["t_max_c"].idxmax()]
+    driest = full.loc[full["precip_mm"].idxmin()]
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric(f"🔥 Fire-weather days {int(latest['year'])}",
@@ -1544,6 +1610,24 @@ def render_weather_section(
               f"{hottest['t_max_c']:.1f} °C mean daily max", delta_color="off")
     k4.metric("🏜️ Driest season", f"{int(driest['year'])}",
               f"{driest['precip_mm']:.0f} mm total", delta_color="off")
+
+    cut = seasons[~seasons["complete"]]
+    if not cut.empty and len(full) < len(seasons):
+        c = cut.iloc[-1]
+        st.caption(
+            f"⚠️ **The {int(c['year'])} season is incomplete** — the weather "
+            f"record holds {int(c['season_days'])} of its {SEASON_DAYS} days. "
+            f"It already counts **{c['fire_weather_days']:.0f} fire-weather "
+            f"days**, a floor that can only rise, but it is left out of the "
+            f"figures above and the anomalies below, greyed in the bar chart "
+            f"and hollow (*) in the scatter."
+        )
+    elif not cut.empty:
+        st.caption(
+            "⚠️ Every season in this range is incomplete, so the figures "
+            "above describe partial seasons. Widen the year range for a "
+            "fair comparison."
+        )
 
     st.caption(
         f"A **fire-weather day** is a day whose maximum temperature reached "
