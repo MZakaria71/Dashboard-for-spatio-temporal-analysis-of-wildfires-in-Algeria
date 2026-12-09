@@ -657,6 +657,68 @@ def chart_monthly(df: pd.DataFrame, suffix: str) -> go.Figure:
     return fig
 
 
+def chart_fire_calendar(
+    df: pd.DataFrame, suffix: str, partial: Optional[Tuple[int, int]] = None,
+) -> go.Figure:
+    """Burned area for every month of every year, as one grid.
+
+    The monthly chart sums all years into one profile, and the annual chart
+    sums all months into one bar, so neither can show a season starting
+    earlier or running later. This keeps both axes.
+
+    Coloured on a log scale. National months span four orders of magnitude, and
+    on a linear scale August 2012 alone takes the top of the range and leaves
+    nearly every other month the same pale colour. Months the record does not
+    yet hold (after the incomplete final year's last month) are left empty,
+    so they cannot be mistaken for months without fire.
+    """
+    if df.empty or float(df[SEL_COL].sum()) <= 0:
+        return _empty_fig("No burned area in this selection")
+
+    grid = (df.groupby(["month", "year"])[SEL_COL].sum()
+              .unstack("year").reindex(range(1, 13)))
+    if partial is not None and partial[0] in grid.columns:
+        grid.loc[grid.index > partial[1], partial[0]] = float("nan")
+
+    floor = 0.05      # km²: zero, and anything this small, shares one colour
+    shown = grid.clip(lower=floor).where(grid.notna())
+    z = shown.apply(lambda col: col.map(math.log10))
+    # Top of the scale at the busiest month, not the next power of ten, so
+    # the darkest colour is in use. Ticks stay on the powers of ten.
+    top = max(float(z.max().max()), 0.0)
+    ticks = list(range(-1, math.floor(top) + 1))
+
+    hover = grid.apply(lambda col: col.map(
+        lambda v: "not in the record yet" if pd.isna(v)
+        else "no fire" if v <= 0 else f"{v:,.1f} km²"))
+    fig = go.Figure(go.Heatmap(
+        z=z.to_numpy(), x=grid.columns.astype(int),
+        y=[MONTH_NAMES[m] for m in grid.index],
+        customdata=hover.to_numpy(),
+        hovertemplate="%{y} %{x}: %{customdata}<extra></extra>",
+        colorscale=[[0.0, "#FFFFFF"], [0.02, "#FFF3C4"], [0.35, "#FEB24C"],
+                    [0.7, "#E31A1C"], [1.0, "#67000D"]],
+        zmin=math.log10(floor), zmax=top, hoverongaps=False,
+        xgap=1, ygap=1,
+        colorbar=dict(
+            title="km²", tickvals=ticks,
+            ticktext=[f"{10 ** t:g}" for t in ticks],
+            thickness=12, len=0.9,
+        ),
+    ))
+    fig.update_layout(
+        title=f"Fire Calendar: Burned Area by Month and Year{suffix}",
+        template="plotly_white", height=380,
+        # Shows through only where there is no cell: months not yet in the
+        # record, and the hairline gaps that keep the cells apart.
+        plot_bgcolor=NODATA_FILL,
+        xaxis=dict(dtick=2, title="Year", showgrid=False),
+        yaxis=dict(autorange="reversed", showgrid=False, title=""),
+        margin=dict(l=0, r=0, t=50, b=0),
+    )
+    return fig
+
+
 def chart_seasonal(df: pd.DataFrame, suffix: str) -> go.Figure:
     if df.empty:
         return _empty_fig("No data")
@@ -2446,7 +2508,21 @@ def main() -> None:
             "regime keeps returning, which is what fuel management acts on."
         )
 
-        # ── Row 3: Seasonality + Land cover ─────────────────────────────────
+        # ── Row 3: Fire calendar ────────────────────────────────────────────
+        st.markdown("---")
+        st.subheader("🗓️ Fire Calendar")
+        st.plotly_chart(chart_fire_calendar(df_burn, title_suffix, partial),
+                        key="burn_calendar", **STRETCH)
+        st.caption(
+            "Every month of every year in one grid: read along a row to see "
+            "whether that month burns more or less over time, down a column "
+            "to see how long each season ran. The colour scale is "
+            "logarithmic, each step ten times the last, so a quiet month "
+            "still shows next to August 2012. White is no fire; grey is a "
+            "month the record does not hold yet."
+        )
+
+        # ── Row 4: Seasonality + Land cover ─────────────────────────────────
         st.markdown("---")
         col_season, col_cover = st.columns(2)
 
