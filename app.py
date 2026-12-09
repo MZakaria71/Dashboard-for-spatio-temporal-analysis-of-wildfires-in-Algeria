@@ -43,9 +43,15 @@ st.set_page_config(
 #
 # Two selectors per rule because Streamlit changed the radio's internals: it
 # used to render BaseWeb (label[data-baseweb="radio"], mark as the label's first
-# div) and now renders React Aria (label[data-testid="stRadioOption"], mark
-# nested two divs deeper). Cloud runs the new one and the pinned local version
-# the old one, so both are matched; whichever is absent simply never applies.
+# div) and now renders React Aria (label[data-testid="stRadioOption"]). Both are
+# matched; whichever is absent simply never applies.
+#
+# The React Aria mark is found by what it sits next to, not by how deep it is.
+# Its wrapper depth has already changed once under a fixed selector, which then
+# landed on the inner dot instead of the ring: on 1.68 the dot was stretched to
+# 20 x 14 px inside a 16 px ring and every option rendered as "( )". The mark
+# is always the element just before the option's text, so :has(+ text) holds
+# however many wrappers Streamlit adds or removes around it.
 #
 # Sizes are in rem, not multiples of the inherited size, because the two
 # versions disagree on the default (16 px then, 14 px now) and the switch should
@@ -73,12 +79,15 @@ st.markdown(
     /* The mark is the widget library's and sized in px, so it has to be scaled
        by hand or it stays a dot next to grown text. */
     .st-key-main_view label[data-baseweb="radio"] > div:first-of-type,
-    .st-key-main_view [data-testid="stRadioOption"] > div > div > div:first-child {
+    .st-key-main_view [data-testid="stRadioOption"]
+        div:has(+ [data-testid="stMarkdownContainer"]) {
         height: 1.25rem;
         width: 1.25rem;
+        flex-shrink: 0;
     }
     .st-key-main_view label[data-baseweb="radio"] > div:first-of-type > div,
-    .st-key-main_view [data-testid="stRadioOption"] > div > div > div:first-child > div {
+    .st-key-main_view [data-testid="stRadioOption"]
+        div:has(+ [data-testid="stMarkdownContainer"]) > div {
         height: 0.5rem;
         width: 0.5rem;
     }
