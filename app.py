@@ -1212,8 +1212,16 @@ def chart_ign_size_dist(df: pd.DataFrame, suffix: str) -> go.Figure:
 
 def chart_burned_per_ignition(
     df_burn: pd.DataFrame, df_ign: pd.DataFrame, suffix: str,
+    partial_year: Optional[int] = None,
 ) -> go.Figure:
-    """km² burned per ignition — separates many small starts from few big ones."""
+    """km² burned per ignition — separates many small starts from few big ones.
+
+    The two records end at different times, so in the burned-area record's
+    incomplete final year the numerator stops months before the denominator
+    does: 2026 read 0.05 km² per ignition against a typical ~1 because
+    MCD64A1 ends in June and FIRMS runs into September. That bar is greyed,
+    as on the annual burned-area chart.
+    """
     if df_ign.empty:
         return _empty_fig("No ignitions in this selection")
     burned = df_burn.groupby("year")[SEL_COL].sum()
@@ -1230,6 +1238,11 @@ def chart_burned_per_ignition(
         labels={"year": "Year", "per_ignition": "km² per ignition"},
         template="plotly_white", color_discrete_sequence=["#BC6C25"],
     )
+    if partial_year is not None and (joined["year"] == partial_year).any():
+        fig.update_traces(marker_color=[
+            PARTIAL_FILL if y == partial_year else "#BC6C25"
+            for y in joined["year"]
+        ])
     fig.update_layout(showlegend=False, xaxis=dict(dtick=2))
     return fig
 
@@ -1898,10 +1911,16 @@ def render_ignition_section(
     det_per_fire = float(df["n_detections"].mean()) if n_ign else 0.0
 
     # Burned area and ignitions can cover different periods. Compute the ratio
-    # only over years where both exist, otherwise it silently reads low.
+    # only over years where both exist, otherwise it silently reads low. The
+    # burned-area record's incomplete final year is not one of them: it ends
+    # months before the ignitions in that year do.
+    partial = partial_final_year()
+    partial_year = partial[0] if partial else None
     burn_years = set(df_burn.loc[df_burn[SEL_COL] > 0, "year"].unique())
+    burn_years.discard(partial_year)
     both = df[df["year"].isin(burn_years)]
-    burned_total = float(df_burn[SEL_COL].sum())
+    burned_total = float(
+        df_burn.loc[df_burn["year"].isin(burn_years), SEL_COL].sum())
     ratio = f"{burned_total / len(both):,.2f} km²" if len(both) else "—"
 
     i1, i2, i3, i4 = st.columns(4)
@@ -1911,8 +1930,8 @@ def render_ignition_section(
               help="Mean MODIS/VIIRS detections per fire event — a proxy for "
                    "fire size. Higher means fewer, larger fires.")
     i4.metric("🔥 Burned per ignition", ratio,
-              help="Averaged over years where both burned-area and ignition "
-                   "data exist.")
+              help="Averaged over the complete years both the burned-area "
+                   "and the ignition record hold.")
 
     provisional = provisional_years(ign)
     shown = [y for y in provisional if yr_min <= y <= yr_max]
@@ -1983,8 +2002,9 @@ def render_ignition_section(
             key="ign_season_timing", **STRETCH,
         )
     with c4:
-        st.plotly_chart(chart_burned_per_ignition(df_burn, df, suffix),
-                        key="ign_burned_per", **STRETCH)
+        st.plotly_chart(
+            chart_burned_per_ignition(df_burn, df, suffix, partial_year),
+            key="ign_burned_per", **STRETCH)
 
     st.plotly_chart(chart_ign_size_dist(df, suffix), key="ign_size_dist",
                     **STRETCH)
