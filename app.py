@@ -495,18 +495,146 @@ def chart_annual_bar(
     return fig
 
 
-def chart_trend_line(df: pd.DataFrame, suffix: str) -> go.Figure:
-    annual = df.groupby("year")[SEL_COL].sum().reset_index()
+# ── Trend test ────────────────────────────────────────────────────────────────
+# Burned area is dominated by a few extreme years (2012 alone holds 13% of
+# the record), so a least-squares line through it mostly reports where those
+# years fall. Both tools here are rank-based instead: Theil-Sen takes the
+# median of every pairwise slope, and Mann-Kendall asks only whether later
+# years tend to sit above or below earlier ones. Neither needs scipy; on this
+# record they match pymannkendall's original_test to the printed digit.
+MIN_TREND_YEARS = 8
+
+
+def mann_kendall(values: Sequence[float]) -> Tuple[float, float]:
+    """Mann-Kendall S statistic and two-sided p-value (normal approximation).
+
+    The variance carries the tie correction, which matters here: a quiet
+    commune is mostly years of exactly zero.
+    """
+    x = [float(v) for v in values]
+    n = len(x)
+    s = sum((x[j] > x[i]) - (x[j] < x[i])
+            for i in range(n) for j in range(i + 1, n))
+    ties = pd.Series(x).value_counts()
+    var = (n * (n - 1) * (2 * n + 5)
+           - float((ties * (ties - 1) * (2 * ties + 5)).sum())) / 18.0
+    if var <= 0 or s == 0:
+        return float(s), 1.0
+    z = (s - math.copysign(1, s)) / math.sqrt(var)   # continuity correction
+    return float(s), math.erfc(abs(z) / math.sqrt(2))
+
+
+def sen_slope(years: Sequence[float], values: Sequence[float]) -> Tuple[float, float]:
+    """Theil-Sen slope and intercept: medians, so one extreme year cannot tilt it."""
+    t = [float(v) for v in years]
+    x = [float(v) for v in values]
+    slopes = [(x[j] - x[i]) / (t[j] - t[i])
+              for i in range(len(x)) for j in range(i + 1, len(x))
+              if t[j] != t[i]]
+    slope = float(pd.Series(slopes).median())
+    intercept = float(pd.Series([xi - slope * ti for ti, xi in zip(t, x)]).median())
+    return slope, intercept
+
+
+def burn_trend(df: pd.DataFrame, partial_year: Optional[int] = None) -> Optional[dict]:
+    """Trend of annual burned area over the complete years in `df`.
+
+    None when there are too few years to say anything. The incomplete final
+    year is left out, because its short total would otherwise read as part of
+    a decline.
+    """
+    annual = df.groupby("year")[SEL_COL].sum()
+    if partial_year is not None:
+        annual = annual[annual.index != partial_year]
+    if len(annual) < MIN_TREND_YEARS or float(annual.sum()) <= 0:
+        return None
+    s, p = mann_kendall(annual.to_numpy())
+    slope, intercept = sen_slope(annual.index.to_numpy(), annual.to_numpy())
+    mean = float(annual.mean())
+    return dict(
+        years=(int(annual.index.min()), int(annual.index.max())),
+        n=len(annual), s=s, p=p, slope=slope, intercept=intercept,
+        pct_decade=100.0 * 10.0 * slope / mean if mean else 0.0,
+    )
+
+
+def _p_text(p: float) -> str:
+    return "p < 0.001" if p < 0.001 else f"p = {p:.3f}" if p < 0.05 else f"p = {p:.2f}"
+
+
+def trend_sentence(trend: dict) -> str:
+    """One-line verdict, worded so 'no trend' is not read as 'stable'."""
+    span = f"{trend['years'][0]}–{trend['years'][1]}"
+    size = (f"{trend['slope']:+,.1f} km²/yr, {trend['pct_decade']:+.0f}% of the "
+            f"period mean per decade")
+    if trend["p"] < 0.05:
+        way = "decline" if trend["slope"] < 0 else "rise"
+        return (f"**Significant {way}** over {span} (Mann–Kendall "
+                f"{_p_text(trend['p'])}): Sen's slope {size}.")
+    return (f"**No significant trend** over {span} (Mann–Kendall "
+            f"{_p_text(trend['p'])}). Sen's slope is {size}, but year-to-year "
+            f"swings are too large to tell it from chance.")
+
+
+def chart_trend_line(
+    df: pd.DataFrame, suffix: str, partial_year: Optional[int] = None,
+) -> go.Figure:
+    """Annual totals with a 5-year mean and the Theil-Sen line through them.
+
+    This chart used to redraw the annual bar chart above it as a line. It now
+    answers the question its title asks.
+    """
+    annual = df.groupby("year")[SEL_COL].sum()
     if annual.empty:
         return _empty_fig("No data")
-    fig = px.line(
-        annual, x="year", y=SEL_COL,
-        title=f"Burned Area Trend{suffix}",
-        labels={"year": "Year", SEL_COL: "Burned area (km²)"},
-        template="plotly_white", markers=True,
+    full = annual[annual.index != partial_year] if partial_year else annual
+    # Centred, and allowed to shorten at the ends rather than stop short.
+    smooth = full.rolling(5, center=True, min_periods=3).mean()
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=full.index, y=full.values, mode="lines+markers", name="Annual",
+        line=dict(color="#F4A261", width=1), marker=dict(size=5),
+        hovertemplate="%{x}: %{y:,.0f} km²<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=smooth.index, y=smooth.values, mode="lines", name="5-year mean",
+        line=dict(color="#B5000A", width=3),
+        hovertemplate="%{x}: %{y:,.0f} km² (5-yr mean)<extra></extra>",
+    ))
+    if partial_year is not None and partial_year in annual.index:
+        fig.add_trace(go.Scatter(
+            x=[partial_year], y=[float(annual[partial_year])], mode="markers",
+            name=f"{partial_year} (incomplete)",
+            marker=dict(size=7, color=PARTIAL_FILL,
+                        line=dict(width=1, color="#868E96")),
+            hovertemplate="%{x}: %{y:,.0f} km² so far, "
+                          "not in the trend<extra></extra>",
+        ))
+
+    trend = burn_trend(df, partial_year)
+    title = f"Burned Area Trend{suffix}"
+    if trend is not None:
+        y0, y1 = trend["years"]
+        line = [trend["intercept"] + trend["slope"] * y for y in (y0, y1)]
+        significant = trend["p"] < 0.05
+        fig.add_trace(go.Scatter(
+            x=[y0, y1], y=line, mode="lines", name="Sen's slope",
+            line=dict(color="#1D3557", width=2,
+                      dash="solid" if significant else "dash"),
+            hovertemplate=f"Sen's slope: {trend['slope']:+,.1f} km²/yr"
+                          f"<extra></extra>",
+        ))
+        title += (f"<br><sup>{trend['slope']:+,.1f} km²/yr · Mann–Kendall "
+                  f"{_p_text(trend['p'])}"
+                  f"{'' if significant else ' (not significant)'}</sup>")
+
+    fig.update_layout(
+        title=title, template="plotly_white",
+        xaxis_title="Year", yaxis_title="Burned area (km²)",
+        xaxis=dict(dtick=2), hovermode="x unified",
+        legend=dict(orientation="h", y=-0.25, x=0, title=None),
     )
-    fig.update_traces(line_color="#B5000A", marker_color="#E25822")
-    fig.update_layout(xaxis=dict(dtick=2))
     return fig
 
 
@@ -2287,8 +2415,22 @@ def main() -> None:
                 chart_annual_bar(df_burn, title_suffix,
                                  partial[0] if partial else None),
                 key="burn_annual", **STRETCH)
-            st.plotly_chart(chart_trend_line(df_burn, title_suffix),
-                            key="burn_trend", **STRETCH)
+            partial_year = partial[0] if partial else None
+            st.plotly_chart(
+                chart_trend_line(df_burn, title_suffix, partial_year),
+                key="burn_trend", **STRETCH)
+            trend = burn_trend(df_burn, partial_year)
+            if trend is None:
+                st.caption(
+                    f"A trend needs at least {MIN_TREND_YEARS} complete years "
+                    f"with some fire. Widen the year range to test one.")
+            else:
+                st.caption(
+                    trend_sentence(trend) + " Both measures are rank-based, "
+                    "so a single extreme season cannot manufacture a trend "
+                    "on its own. Mann–Kendall treats years as independent; "
+                    "a run of linked years would make p look smaller than "
+                    "it is.")
 
         # ── Row 2: Recurrence ───────────────────────────────────────────────
         st.markdown("---")
