@@ -707,7 +707,8 @@ def chart_fire_calendar(
         ),
     ))
     fig.update_layout(
-        title=f"Fire Calendar: Burned Area by Month and Year{suffix}",
+        # Short enough to fit a phone; the section heading names the chart.
+        title=f"Burned Area by Month{suffix}",
         template="plotly_white", height=380,
         # Shows through only where there is no cell: months not yet in the
         # record, and the hairline gaps that keep the cells apart.
