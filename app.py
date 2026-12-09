@@ -2614,6 +2614,20 @@ def main() -> None:
             file_name="landcover_selection.csv",
             mime="text/csv",
         )
+        # The ignition events were browsable but not exportable, so the one
+        # record that places individual fires could not be taken elsewhere.
+        # Same scope and years as everything else on the page.
+        ign_all = load_ignitions()
+        if ign_all is not None and not ign_all.empty:
+            ign_sel = filter_ignitions(ign_all, selected_wilaya, commune_code,
+                                       yr_min, yr_max)
+            st.download_button(
+                f"⬇️ Ignitions CSV ({len(ign_sel):,} events)",
+                to_csv_bytes(ign_sel),
+                file_name="ignitions_selection.csv",
+                mime="text/csv",
+                disabled=ign_sel.empty,
+            )
 
     st.caption(
         "Algeria Wildfire Analysis · Built with Streamlit + Plotly · "
