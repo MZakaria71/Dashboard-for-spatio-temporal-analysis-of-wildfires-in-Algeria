@@ -1892,8 +1892,17 @@ EVENT_RANKS = {
 }
 
 
-def event_table(df: pd.DataFrame, rank_by: str, top_n: int) -> pd.DataFrame:
-    """The top `top_n` events by the chosen measure, ready to display."""
+def event_table(
+    df: pd.DataFrame, rank_by: str, top_n: int,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """The top `top_n` events by the chosen measure: (display table, raw rows).
+
+    Both share one positional index, so a row selected in the table is the
+    same position in the raw rows. They used to travel together as
+    `table.attrs["rows"]`, but Streamlit serialises a frame's attrs to JSON
+    when it displays it, and on pandas 3 a DataFrame in there makes every
+    render log a warning.
+    """
     col, _ = EVENT_RANKS[rank_by]
     top = df.nlargest(top_n, col).copy()
     out = pd.DataFrame({
@@ -1909,10 +1918,7 @@ def event_table(df: pd.DataFrame, rank_by: str, top_n: int) -> pd.DataFrame:
         "Total FRP (MW)": top["frp_sum_mw"].astype("float64").round(0),
         "Source": top["source"].astype(str),
     })
-    # Keep the original rows alongside, so a selected display row can be
-    # traced back to its ignition without re-deriving anything.
-    out.attrs["rows"] = top.reset_index(drop=True)
-    return out.reset_index(drop=True)
+    return out.reset_index(drop=True), top.reset_index(drop=True)
 
 
 @st.cache_data(show_spinner=False)
@@ -2012,8 +2018,7 @@ def render_event_catalogue(
         top_n = st.selectbox("Show", [25, 50, 100, 250], index=1,
                              key="event_top_n", label_visibility="collapsed")
 
-    table = event_table(df, rank_by, int(top_n))
-    rows = table.attrs["rows"]
+    table, rows = event_table(df, rank_by, int(top_n))
 
     st.caption(
         f"The {len(table)} largest of **{len(df):,}** events{suffix}, by "
